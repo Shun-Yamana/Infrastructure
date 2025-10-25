@@ -1,0 +1,789 @@
+# Main Terraform configuration for AWS infrastructure
+    `apply` が成功すると、ALB、NAT GW、Fargate、RDSは**秒単位で課金**されます。学習が終わったら**必ず `terraform destroy` を実行してください**。
+  * **`destroy` 後の手動削除:**
+    `destroy` しても、**ECRコンテナイメージ**と **CloudWatch Logs** は自動で削除されません。課金を完全にゼロにするには、これらをAWSコンソールから手動で削除してください。
+
+-----
+
+### `main.tf` (ステップ1〜3 全エラー修正・CI/CD対応 完全版)
+
+```terraform
+# Terraformの基本設定
+terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.0"
+    }
+    # DBパスワード生成用
+    random = {
+      source  = "hashicorp/random"
+      version = "~> 3.0"
+    }
+  }
+}
+
+# AWSプロバイダーの設定
+provider "aws" {
+  region = "ap-northeast-1" # 東京リージョン
+}
+
+# -----------------------------------------------
+# VPC (仮想ネットワーク)
+# -----------------------------------------------
+resource "aws_vpc" "my_vpc" {
+  cidr_block           = "10.0.0.0/16" # IPv4の範囲
+  enable_dns_hostnames = true          # DNSホスト名を有効化
+
+  tags = {
+    Name = "MyVPC-Prod"
+  }
+}
+
+# -----------------------------------------------
+# サブネット (VPC内の区画)
+# -----------------------------------------------
+
+# --- パブリックサブネット (ALB / NAT GW / Bastion用) ---
+resource "aws_subnet" "public_1a" {
+  vpc_id                  = aws_vpc.my_vpc.id
+  cidr_block              = "10.0.1.0/24"
+  availability_zone       = "ap-northeast-1a"
+  map_public_ip_on_launch = true
+
+  tags = {
+    Name = "Subnet-Public-1a"
+  }
+}
+
+resource "aws_subnet" "public_1c" {
+  vpc_id                  = aws_vpc.my_vpc.id
+  cidr_block              = "10.0.2.0/24"
+  availability_zone       = "ap-northeast-1c"
+  map_public_ip_on_launch = true
+
+  tags = {
+    Name = "Subnet-Public-1c"
+  }
+}
+
+# --- ### 修正 (サブネット競合エラー対応) ### ---
+# --- プライベートサブネット (App用 / Fargate用) ---
+resource "aws_subnet" "private_app_1a" {
+  vpc_id            = aws_vpc.my_vpc.id
+  cidr_block        = "10.0.30.0/24" # 競合を避けるため変更
+  availability_zone = "ap-northeast-1a"
+
+  tags = {
+    Name = "Subnet-Private-App-1a"
+  }
+}
+
+resource "aws_subnet" "private_app_1c" {
+  vpc_id            = aws_vpc.my_vpc.id
+  cidr_block        = "10.0.31.0/24" # 競合を避けるため変更
+  availability_zone = "ap-northeast-1c"
+
+  tags = {
+    Name = "Subnet-Private-App-1c"
+  }
+}
+
+# --- プライベートサブネット (DB用 / RDS用) ---
+resource "aws_subnet" "private_db_1a" {
+  vpc_id            = aws_vpc.my_vpc.id
+  cidr_block        = "10.0.40.0/24" # 競合を避けるため変更
+  availability_zone = "ap-northeast-1a"
+
+  tags = {
+    Name = "Subnet-Private-DB-1a"
+  }
+}
+
+resource "aws_subnet" "private_db_1c" {
+  vpc_id            = aws_vpc.my_vpc.id
+  cidr_block        = "10.0.41.0/24" # 競合を避けるため変更
+  availability_zone = "ap-northeast-1c"
+
+  tags = {
+    Name = "Subnet-Private-DB-1c"
+  }
+}
+
+
+# -----------------------------------------------
+# ネットワークの「出口」
+# -----------------------------------------------
+
+resource "aws_internet_gateway" "my_igw" {
+  vpc_id = aws_vpc.my_vpc.id
+  tags = {
+    Name = "MyIGW"
+  }
+}
+
+resource "aws_eip" "nat_eip" {
+  domain = "vpc"
+  tags = {
+    Name = "EIP for NAT Gateway"
+  }
+}
+
+resource "aws_nat_gateway" "my_nat_gw" {
+  allocation_id = aws_eip.nat_eip.id
+  subnet_id     = aws_subnet.public_1a.id
+  tags = {
+    Name = "MyNATGateway"
+  }
+  depends_on = [aws_internet_gateway.my_igw]
+}
+
+
+# -----------------------------------------------
+# ルートテーブル (交通ルール)
+# -----------------------------------------------
+
+resource "aws_route_table" "public_rt" {
+  vpc_id = aws_vpc.my_vpc.id
+  route {
+    cidr_block = "0.0.0.0/0"
+    gateway_id = aws_internet_gateway.my_igw.id
+  }
+  tags = {
+    Name = "RouteTable-Public"
+  }
+}
+
+resource "aws_route_table" "private_app_rt" {
+  vpc_id = aws_vpc.my_vpc.id
+  route {
+    cidr_block     = "0.0.0.0/0"
+    nat_gateway_id = aws_nat_gateway.my_nat_gw.id
+  }
+  tags = {
+    Name = "RouteTable-Private-App"
+  }
+}
+
+resource "aws_route_table" "private_db_rt" {
+  vpc_id = aws_vpc.my_vpc.id
+  tags = {
+    Name = "RouteTable-Private-DB"
+  }
+}
+
+# ルートテーブルの関連付け
+resource "aws_route_table_association" "public_1a_assoc" {
+  subnet_id      = aws_subnet.public_1a.id
+  route_table_id = aws_route_table.public_rt.id
+}
+resource "aws_route_table_association" "public_1c_assoc" {
+  subnet_id      = aws_subnet.public_1c.id
+  route_table_id = aws_route_table.public_rt.id
+}
+resource "aws_route_table_association" "private_app_1a_assoc" {
+  subnet_id      = aws_subnet.private_app_1a.id
+  route_table_id = aws_route_table.private_app_rt.id
+}
+resource "aws_route_table_association" "private_app_1c_assoc" {
+  subnet_id      = aws_subnet.private_app_1c.id
+  route_table_id = aws_route_table.private_app_rt.id
+}
+resource "aws_route_table_association" "private_db_1a_assoc" {
+  subnet_id      = aws_subnet.private_db_1a.id
+  route_table_id = aws_route_table.private_db_rt.id
+}
+resource "aws_route_table_association" "private_db_1c_assoc" {
+  subnet_id      = aws_subnet.private_db_1c.id
+  route_table_id = aws_route_table.private_db_rt.id
+}
+
+
+# -----------------------------------------------
+# ECR (変更なし)
+# -----------------------------------------------
+resource "aws_ecr_repository" "my_app_repo" {
+  name = "my-python-app"
+  tags = {
+    Name = "MyApp Repository"
+  }
+}
+
+# -----------------------------------------------
+# IAM (Fargateが使うロール)
+# -----------------------------------------------
+
+# --- 1. アプリ自体が使うロール (タスクロール) ---
+resource "aws_iam_role" "ec2_role" {
+  name = "ec2-ecr-role"
+  
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17",
+    Statement = [
+      {
+        Action    = "sts:AssumeRole",
+        Effect    = "Allow",
+        Principal = {
+          Service = [
+            "ec2.amazonaws.com",
+            "ecs-tasks.amazonaws.com"
+          ]
+        }
+      }
+    ]
+  })
+  
+  # ### 修正 (IAMタグエラー対応) ###
+  tags = {
+    Name = "App-Task-Role-EC2-ECS" # (EC2/ECS) から () を削除
+  }
+}
+
+# ECR読み取り権限
+resource "aws_iam_role_policy_attachment" "ec2_ecr_read_policy" {
+  role       = aws_iam_role.ec2_role.name
+  policy_arn = "arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly"
+}
+
+# Secrets Manager読み取り権限 (DBパスワード取得用)
+resource "aws_iam_role_policy_attachment" "ec2_secrets_read_policy" {
+  role       = aws_iam_role.ec2_role.name
+  policy_arn = "arn:aws:iam::aws:policy/SecretsManagerReadWrite"
+}
+
+# (Bastionホストが使うため Instance Profile は残す)
+resource "aws_iam_instance_profile" "ec2_profile" {
+  name = "ec2-ecr-profile"
+  role = aws_iam_role.ec2_role.name
+}
+
+
+# --- 2. Fargate自体が使うロール (実行ロール) ---
+resource "aws_iam_role" "ecs_task_execution_role" {
+  name = "ecs-task-execution-role"
+  
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17",
+    Statement = [
+      {
+        Action    = "sts:AssumeRole",
+        Effect    = "Allow",
+        Principal = {
+          Service = "ecs-tasks.amazonaws.com"
+        }
+      }
+    ]
+  })
+  
+  tags = {
+    Name = "ECS Task Execution Role"
+  }
+}
+
+resource "aws_iam_role_policy_attachment" "ecs_task_execution_policy" {
+  role       = aws_iam_role.ecs_task_execution_role.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+}
+
+
+# -----------------------------------------------
+# ### <<< 追加: GitHub Actions (OIDC) 認証用
+# -----------------------------------------------
+
+# 1. GitHub OIDC IDプロバイダの登録
+resource "aws_iam_oidc_provider" "github_oidc" {
+  url = "https://token.actions.githubusercontent.com"
+
+  client_id_list = [
+    "sts.amazonaws.com"
+  ]
+
+  thumbprint_list = [
+    "6938fd4d9c60c1c1107c415ab0e9af25b2c7e95b"
+  ]
+
+  tags = {
+    Name = "GitHub-OIDC-Provider"
+  }
+}
+
+# 2. GitHub Actionsが引き受けるためのIAMロール
+resource "aws_iam_role" "github_actions_role" {
+  name = "github-actions-deploy-role"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17",
+    Statement = [
+      {
+        Effect = "Allow",
+        Principal = {
+          Federated = aws_iam_oidc_provider.github_oidc.arn
+        },
+        Action = "sts:AssumeRoleWithWebIdentity",
+        Condition = {
+          StringLike = {
+            # ### !!! 要変更 !!! ###
+            # "YOUR_GITHUB_USERNAME/YOUR_REPO_NAME" の部分をあなたのリポジトリ名に置き換えてください
+            # 例: "repo:yamas/my-python-app:*"
+            "token.actions.githubusercontent.com:sub" : "repo:YOUR_GITHUB_USERNAME/YOUR_REPO_NAME:*"
+          }
+        }
+      }
+    ]
+  })
+
+  tags = {
+    Name = "GitHub-Actions-Role"
+  }
+}
+
+# 3. ロールに必要な権限をアタッチ
+
+# ECRへのプッシュ権限
+resource "aws_iam_policy" "ecr_push_policy" {
+  name        = "github-actions-ecr-push-policy"
+  description = "Allow pushing images to ECR"
+
+  policy = jsonencode({
+    Version = "2012-10-17",
+    Statement = [
+      {
+        Effect = "Allow",
+        Action = [
+          "ecr:GetAuthorizationToken",
+          "ecr:BatchCheckLayerAvailability",
+          "ecr:InitiateLayerUpload",
+          "ecr:UploadLayerPart",
+          "ecr:CompleteLayerUpload",
+          "ecr:PutImage"
+        ],
+        Resource = aws_ecr_repository.my_app_repo.arn
+      }
+    ]
+  })
+}
+
+# ECSサービスを更新(デプロイ)する権限
+resource "aws_iam_policy" "ecs_deploy_policy" {
+  name        = "github-actions-ecs-deploy-policy"
+  description = "Allow updating ECS services"
+
+  policy = jsonencode({
+    Version = "2012-10-17",
+    Statement = [
+      {
+        Effect = "Allow",
+        Action = [
+          "ecs:UpdateService",
+          "ecs:DescribeServices"
+        ],
+        Resource = [
+          aws_ecs_service.my_app_service.id,
+          aws_ecs_cluster.my_cluster.arn
+        ]
+      },
+      {
+        Effect = "Allow",
+        Action = "iam:PassRole",
+        Resource = [
+          aws_iam_role.ec2_role.arn,
+          aws_iam_role.ecs_task_execution_role.arn
+        ]
+      }
+    ]
+  })
+}
+
+# ポリシーをロールにアタッチ
+resource "aws_iam_role_policy_attachment" "github_ecr_attach" {
+  role       = aws_iam_role.github_actions_role.name
+  policy_arn = aws_iam_policy.ecr_push_policy.arn
+}
+
+resource "aws_iam_role_policy_attachment" "github_ecs_attach" {
+  role       = aws_iam_role.github_actions_role.name
+  policy_arn = aws_iam_policy.ecs_deploy_policy.arn
+}
+
+
+# -----------------------------------------------
+# セキュリティグループ (ファイアウォール)
+# -----------------------------------------------
+
+# --- アプリサーバー(Fargate)用SG (プライベート) ---
+resource "aws_security_group" "my_server_sg" {
+  name        = "my-server-sg-private"
+  description = "Allow App port (port 8080) from ALB and SSH from Bastion"
+  vpc_id      = aws_vpc.my_vpc.id
+
+  # SSH (22番ポート) の許可
+  ingress {
+    from_port       = 22
+    to_port         = 22
+    protocol        = "tcp"
+    security_groups = [aws_security_group.bastion_sg.id]
+  }
+
+  # アプリ（8080番ポート）の許可
+  ingress {
+    from_port       = 8080
+    to_port         = 8080
+    protocol        = "tcp"
+    security_groups = [aws_security_group.alb_sg.id]
+  }
+
+  # 出力 (NAT GW経由で外に出る)
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+  
+  # ### 修正 (SG循環参照エラー対応) ###
+  # (RDSへのEgressルールは削除)
+
+  tags = {
+    Name = "My Server SG (Fargate/Private)"
+  }
+}
+
+# --- 踏み台サーバー用SG (パブリック) ---
+resource "aws_security_group" "bastion_sg" {
+  name        = "bastion-sg"
+  description = "Allow SSH from User IP"
+  vpc_id      = aws_vpc.my_vpc.id
+
+  ingress {
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["163.226.192.16/32"] # あなたのIP
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = {
+    Name = "Bastion SG"
+  }
+}
+
+# --- ALB用SG (パブリック) ---
+resource "aws_security_group" "alb_sg" {
+  name        = "alb-sg"
+  description = "Allow HTTP from Internet"
+  vpc_id      = aws_vpc.my_vpc.id
+
+  ingress {
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = {
+    Name = "ALB SG"
+  }
+}
+
+# --- RDS用SG (プライベート) ---
+resource "aws_security_group" "rds_sg" {
+  name        = "rds-sg"
+  description = "Allow MySQL from App Server"
+  vpc_id      = aws_vpc.my_vpc.id
+
+  ingress {
+    from_port       = 3306
+    to_port         = 3306
+    protocol        = "tcp"
+    security_groups = [aws_security_group.my_server_sg.id] # App(Fargate)からのみ
+  }
+
+  tags = {
+    Name = "RDS SG (Private)"
+  }
+}
+
+# --- ### 修正 (SG循環参照エラー対応) ### ---
+# (Egressルールを別リソースとして定義)
+resource "aws_security_group_rule" "app_to_rds_egress" {
+  type                     = "egress"
+  from_port                = 3306
+  to_port                  = 3306
+  protocol                 = "tcp"
+  security_group_id        = aws_security_group.my_server_sg.id # このSG「から」
+  source_security_group_id = aws_security_group.rds_sg.id     # このSG「へ」
+  description              = "Allow Egress from App to RDS"
+}
+
+
+# -----------------------------------------------
+# EC2インスタンス (Bastionのみ)
+# -----------------------------------------------
+data "aws_ami" "amazon_linux" {
+  most_recent = true
+  owners      = ["amazon"]
+  filter {
+    name   = "name"
+    values = ["al2023-ami-2023.*-kernel-6.1-x86_64"]
+  }
+  filter {
+    name   = "virtualization-type"
+    values = ["hvm"]
+  }
+}
+
+# --- 踏み台サーバー (パブリックサブネットに配置) ---
+resource "aws_instance" "bastion_host" {
+  ami           = data.aws_ami.amazon_linux.id
+  instance_type = "t3.micro"
+  key_name      = "tokyo-bastion-key"
+
+  iam_instance_profile = aws_iam_instance_profile.ec2_profile.name
+
+  subnet_id              = aws_subnet.public_1a.id
+  vpc_security_group_ids = [aws_security_group.bastion_sg.id]
+
+  tags = {
+    Name = "Terraform-Bastion-Host"
+  }
+}
+
+
+# -----------------------------------------------
+# ALB (Application Load Balancer)
+# -----------------------------------------------
+
+resource "aws_lb" "my_alb" {
+  name               = "my-app-alb"
+  internal           = false
+  load_balancer_type = "application"
+  security_groups    = [aws_security_group.alb_sg.id]
+
+  subnets = [
+    aws_subnet.public_1a.id,
+    aws_subnet.public_1c.id
+  ]
+
+  tags = {
+    Name = "My App ALB"
+  }
+}
+
+resource "aws_lb_target_group" "my_app_tg" {
+  name        = "my-app-tg"
+  port        = 8080
+  protocol    = "HTTP"
+  vpc_id      = aws_vpc.my_vpc.id
+  
+  target_type = "ip" # Fargate用
+
+  health_check {
+    path = "/"
+    port = "traffic-port"
+  }
+
+  tags = {
+    Name = "My App TG"
+  }
+}
+
+resource "aws_lb_listener" "my_app_listener" {
+  load_balancer_arn = aws_lb.my_alb.arn
+  port              = "80"
+  protocol          = "HTTP"
+
+  default_action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.my_app_tg.arn
+  }
+}
+
+
+# -----------------------------------------------
+# ECS (Elastic Container Service) / Fargate
+# -----------------------------------------------
+
+resource "aws_ecs_cluster" "my_cluster" {
+  name = "my-app-cluster"
+  tags = {
+    Name = "My App Cluster"
+  }
+}
+
+resource "aws_ecs_task_definition" "my_app_task" {
+  family = "my-app-task"
+  
+  network_mode             = "awsvpc"
+  requires_compatibilities = ["FARGATE"]
+  
+  cpu    = 256  # 0.25 vCPU
+  memory = 512 # 0.5 GB
+  
+  execution_role_arn = aws_iam_role.ecs_task_execution_role.arn
+  task_role_arn      = aws_iam_role.ec2_role.arn
+
+  container_definitions = jsonencode([
+    {
+      name      = "my-app-container"
+      # ### !!! 要変更 !!! ###
+      # ECRイメージURI (アカウントID) をあなたのものに置き換えてください
+      image     = "203553641035.dkr.ecr.ap-northeast-1.amazonaws.com/my-python-app:latest"
+      essential = true
+      
+      portMappings = [
+        {
+          containerPort = 8080
+          hostPort      = 8080
+          protocol      = "tcp"
+        }
+      ]
+      
+      logConfiguration = {
+        logDriver = "awslogs"
+        options = {
+          "awslogs-group"         = "/ecs/my-app-task"
+          "awslogs-region"        = "ap-northeast-1"
+          "awslogs-stream-prefix" = "ecs"
+        }
+      }
+    }
+  ])
+
+  tags = {
+    Name = "My App Task Definition"
+  }
+}
+
+resource "aws_ecs_service" "my_app_service" {
+  name            = "my-app-service"
+  cluster         = aws_ecs_cluster.my_cluster.id
+  task_definition = aws_ecs_task_definition.my_app_task.arn
+  
+  desired_count = 1
+  launch_type   = "FARGATE"
+  
+  network_configuration {
+    subnets = [
+      aws_subnet.private_app_1a.id,
+      aws_subnet.private_app_1c.id
+    ]
+    security_groups = [aws_security_group.my_server_sg.id]
+    assign_public_ip = false
+  }
+
+  load_balancer {
+    target_group_arn = aws_lb_target_group.my_app_tg.arn
+    container_name   = "my-app-container"
+    container_port   = 8080
+  }
+
+  depends_on = [aws_lb_listener.my_app_listener]
+  
+  health_check_grace_period_seconds = 60
+
+  tags = {
+    Name = "My App Service"
+  }
+}
+
+
+# -----------------------------------------------
+# データベース (RDS)
+# -----------------------------------------------
+
+resource "random_password" "db_password" {
+  length  = 16
+  special = false
+}
+
+resource "aws_secretsmanager_secret" "db_password" {
+  name = "prod/db/password"
+  tags = {
+    Name = "DB Password"
+  }
+}
+
+resource "aws_secretsmanager_secret_version" "db_password" {
+  secret_id     = aws_secretsmanager_secret.db_password.id
+  secret_string = random_password.db_password.result
+}
+
+resource "aws_db_subnet_group" "my_db_subnet_group" {
+  name = "my-db-subnet-group"
+  subnet_ids = [
+    aws_subnet.private_db_1a.id,
+    aws_subnet.private_db_1c.id
+  ]
+  tags = {
+    Name = "My DB Subnet Group"
+  }
+}
+
+resource "aws_db_instance" "my_db" {
+  identifier           = "my-app-db"
+  instance_class       = "db.t3.micro"
+  engine               = "mysql"
+  engine_version       = "8.0"
+  allocated_storage    = 20
+  storage_type         = "gp2"
+  db_name              = "myappdb"
+  username             = "admin"
+  password             = random_password.db_password.result
+  db_subnet_group_name = aws_db_subnet_group.my_db_subnet_group.name
+  vpc_security_group_ids = [aws_security_group.rds_sg.id]
+  skip_final_snapshot  = true
+  multi_az             = false
+  publicly_accessible = false
+
+  tags = {
+    Name = "My App DB"
+  }
+}
+
+
+# -----------------------------------------------
+# アウトプット (接続用IPの表示)
+# -----------------------------------------------
+output "bastion_host_public_ip" {
+  description = "The public IP address of the Bastion Host"
+  value       = aws_instance.bastion_host.public_ip
+}
+
+output "alb_dns_name" {
+  description = "The DNS name of the ALB"
+  value       = aws_lb.my_alb.dns_name
+}
+
+output "rds_endpoint" {
+  description = "The endpoint address of the RDS instance"
+  value       = aws_db_instance.my_db.endpoint
+}
+
+output "rds_db_name" {
+  description = "The database name"
+  value       = aws_db_instance.my_db.db_name
+}
+
+output "db_password_secret_arn" {
+  description = "The ARN of the Secrets Manager secret for the DB password"
+  value       = aws_secretsmanager_secret.db_password.arn
+}
+
+output "github_actions_role_arn" {
+  description = "The ARN of the IAM role for GitHub Actions OIDC"
+  value       = aws_iam_role.github_actions_role.arn
+}
+```
